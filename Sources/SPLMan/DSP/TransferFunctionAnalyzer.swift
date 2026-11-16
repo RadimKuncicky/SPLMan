@@ -87,14 +87,18 @@ enum TransferFunctionDSP {
     /// Bands per octave of the coarse grid on which t*(f) is estimated before
     /// it is interpolated onto the analysis grid.
     static let trackingBandsPerOctave = 12
-    /// The arrival search starts this long before the aligned IR peak.
+    /// Minimum backward reach of the arrival search before the aligned IR
+    /// peak. The backward search otherwise mirrors the forward one, so energy
+    /// that arrives before the aligned (usually high-frequency) arrival, for
+    /// example from a low-frequency box placed closer, can be tracked.
+    /// Negative times cannot be room reflections.
     static let trackingPreSearchDuration: TimeInterval = 0.001
-    /// The arrival search ends after this many periods of the band frequency,
-    /// so at high frequencies it cannot jump onto room reflections that the
-    /// short window is meant to exclude.
+    /// The arrival search reaches this many periods of the band frequency on
+    /// either side of the aligned IR peak, so at high frequencies it cannot
+    /// jump onto room reflections that the short window is meant to exclude.
     static let trackingSearchCycles = 3.0
-    /// Absolute upper limit of the arrival search (subwoofer and crossover
-    /// group delay, not room reflections).
+    /// Absolute limit of the arrival search on either side (subwoofer and
+    /// crossover group delay, not room reflections).
     static let maximumTrackedDelay: TimeInterval = 0.030
     /// Coarse points in the median filter that rejects isolated outliers.
     static let trackingMedianWidth = 5
@@ -110,6 +114,11 @@ enum TransferFunctionDSP {
     /// its maximum is searched.
     private static let trackingEnvelopeSamplesPerWindow = 16.0
     private static let trackingEnvelopeSamplesPerSearch = 8.0
+    /// Fewest cycles in the tracking window (and its estimator band).
+    static let trackingMinimumWindowCycles = 3.0
+    /// Shortest tracking window. The fixed window's 4 ms floor dominates
+    /// above about 1.5 kHz, where it cannot keep early reflections out.
+    static let trackingMinimumWindowDuration: TimeInterval = 0.001
 
     static func analysisFrameCount(sampleRate: Double) -> Int {
         guard sampleRate > 0 else { return SpectrogramAnalyzer.fftSize }
@@ -142,16 +151,43 @@ enum TransferFunctionDSP {
         max(cyclesInWindow, Double(smoothing.bandsPerOctave))
     }
 
+    /// Cycles of the window for `windowType`. The tracking window follows the
+    /// band's arrival, so it can be half as long as the fixed one (at least
+    /// `trackingMinimumWindowCycles`) and lets fewer reflections in. The same
+    /// value sets the bandwidth of its arrival estimator.
+    static func windowCycles(
+        for smoothing: TransferFunctionSmoothing,
+        windowType: TransferFunctionWindowType
+    ) -> Double {
+        switch windowType {
+        case .fixed:
+            windowCycles(for: smoothing)
+        case .tracking:
+            max(trackingMinimumWindowCycles, Double(smoothing.bandsPerOctave) / 2)
+        }
+    }
+
+    /// Shortest window for `windowType`.
+    static func shortestWindowDuration(
+        for windowType: TransferFunctionWindowType
+    ) -> TimeInterval {
+        switch windowType {
+        case .fixed: minimumWindowDuration
+        case .tracking: trackingMinimumWindowDuration
+        }
+    }
+
     static func windowDuration(
         for frequency: Double,
         sampleRate: Double,
         frameCount: Int = SpectrogramAnalyzer.fftSize,
-        cycles: Double = TransferFunctionDSP.cyclesInWindow
+        cycles: Double = TransferFunctionDSP.cyclesInWindow,
+        minimumDuration: TimeInterval = TransferFunctionDSP.minimumWindowDuration
     ) -> TimeInterval {
         guard frequency > 0, sampleRate > 0, frameCount > 2, cycles > 0 else { return 0 }
         let requestedDuration = min(
             preferredMaximumWindowDuration,
-            max(minimumWindowDuration, cycles / frequency)
+            max(minimumDuration, cycles / frequency)
         )
         let maximumRepresentableDuration = Double(frameCount / 2 - 1) / sampleRate
         return min(requestedDuration, maximumRepresentableDuration)
@@ -380,14 +416,16 @@ enum TransferFunctionDSP {
         fft(real: &transferReal, imaginary: &transferImaginary, inverse: true)
 
         let frequencies = gridFrequencies(for: scale)
-        let cycles = windowCycles(for: smoothing)
+        let cycles = windowCycles(for: smoothing, windowType: windowType)
+        let minimumDuration = shortestWindowDuration(for: windowType)
         let trackedArrivals: [TimeInterval]? = windowType == .tracking
             ? trackedArrivalTimes(
                 impulseResponse: transferReal,
                 frequencies: frequencies,
                 sampleRate: frame.sampleRate,
                 cycles: cycles,
-                validBins: validBins
+                validBins: validBins,
+                minimumWindowDuration: minimumDuration
             )
             : nil
         let binWidth = frame.sampleRate / Double(count)
@@ -401,7 +439,8 @@ enum TransferFunctionDSP {
                 frequency: frequency,
                 sampleRate: frame.sampleRate,
                 cycles: cycles,
-                trackedArrival: trackedArrivals?[frequencyIndex] ?? 0
+                trackedArrival: trackedArrivals?[frequencyIndex] ?? 0,
+                minimumWindowDuration: minimumDuration
             )
             guard magnitude.isFinite, magnitude > 1e-12 else { continue }
             let sums = bandSpectralSums(
@@ -595,8 +634,9 @@ enum TransferFunctionDSP {
     }
 
     /// Magnitude of the impulse response at `frequency` through the
-    /// frequency-dependent window: a rising half-Hann of length `pre` ending
-    /// at min(0, trackedArrival), weight 1 up to max(0, trackedArrival) and a
+    /// frequency-dependent window: a rising half-Hann ending at
+    /// min(0, trackedArrival), of length `pre` (or |trackedArrival| when that
+    /// is longer and negative), weight 1 up to max(0, trackedArrival) and a
     /// falling half-Hann of length L after it. Index 0 is t = 0; negative
     /// times wrap at the end of the array. With `trackedArrival` = 0 this is
     /// the classic fixed window. The window is not normalised, so a unit
@@ -606,14 +646,16 @@ enum TransferFunctionDSP {
         frequency: Double,
         sampleRate: Double,
         cycles: Double = TransferFunctionDSP.cyclesInWindow,
-        trackedArrival: TimeInterval = 0
+        trackedArrival: TimeInterval = 0,
+        minimumWindowDuration minimumDuration: TimeInterval = TransferFunctionDSP.minimumWindowDuration
     ) -> Double {
         let count = impulseResponse.count
         let effectiveWindowDuration = windowDuration(
             for: frequency,
             sampleRate: sampleRate,
             frameCount: count,
-            cycles: cycles
+            cycles: cycles,
+            minimumDuration: minimumDuration
         )
         let postSamples = min(
             count / 2 - 1,
@@ -628,10 +670,22 @@ enum TransferFunctionDSP {
         let requestedArrivalSamples = trackedArrival.isFinite
             ? (trackedArrival * sampleRate).rounded()
             : 0
-        let arrivalSamples = Int(max(
+        var arrivalSamples = Int(max(
             -Double(maximumPlateauSamples),
             min(Double(maximumPlateauSamples), requestedArrivalSamples)
         ))
+        // Energy tracked before t = 0 gets a rising ramp at least as long as
+        // its lead, mirroring the long falling ramp after a late arrival. The
+        // ramp stays below half the IR and the whole window below its length.
+        var rampSamples = preSamples
+        if arrivalSamples < 0 {
+            let leadSamples = -arrivalSamples
+            rampSamples = min(count / 2 - 1, max(preSamples, leadSamples))
+            arrivalSamples = -min(
+                leadSamples,
+                max(0, count - 1 - rampSamples - postSamples)
+            )
+        }
         let plateauStart = min(0, arrivalSamples)
         let plateauEnd = max(0, arrivalSamples)
         var real = 0.0
@@ -640,14 +694,14 @@ enum TransferFunctionDSP {
         let signalStepReal = cos(signalStep)
         let signalStepImaginary = sin(signalStep)
 
-        var signalReal = cos(signalStep * Double(plateauStart - preSamples))
-        var signalImaginary = sin(signalStep * Double(plateauStart - preSamples))
-        let preWindowStep = Double.pi / Double(preSamples)
+        var signalReal = cos(signalStep * Double(plateauStart - rampSamples))
+        var signalImaginary = sin(signalStep * Double(plateauStart - rampSamples))
+        let preWindowStep = Double.pi / Double(rampSamples)
         let preWindowStepReal = cos(preWindowStep)
         let preWindowStepImaginary = sin(preWindowStep)
         var windowReal = 1.0
         var windowImaginary = 0.0
-        for offset in (plateauStart - preSamples)..<plateauStart {
+        for offset in (plateauStart - rampSamples)..<plateauStart {
             let weight = 0.5 - 0.5 * windowReal
             let value = impulseResponse[count + offset] * weight
             real += value * signalReal
@@ -710,9 +764,10 @@ enum TransferFunctionDSP {
     ///
     /// On a coarse 1/`trackingBandsPerOctave`-octave grid spanning
     /// `frequencies`, t*(f) is the maximum of the band envelope (Gaussian
-    /// band whose ±1σ spans 1/`cycles` octave) within
-    /// [-`trackingPreSearchDuration`, min(`maximumTrackedDelay`,
-    /// `trackingSearchCycles` / f)], refined by parabolic interpolation.
+    /// band whose ±1σ spans 1/`cycles` octave) within [-p(f), s(f)], where
+    /// s(f) = min(`maximumTrackedDelay`, `trackingSearchCycles` / f) and
+    /// p(f) = max(`trackingPreSearchDuration`, s(f)), refined by parabolic
+    /// interpolation.
     /// Bands below `trackingMinimumRelativeBandPower` of the strongest band,
     /// or whose centre bin is not in `validBins`, are unusable: they are left
     /// out of the median filter and filled by interpolation between the
@@ -726,7 +781,8 @@ enum TransferFunctionDSP {
         frequencies: [Double],
         sampleRate: Double,
         cycles: Double = TransferFunctionDSP.cyclesInWindow,
-        validBins: [Bool]? = nil
+        validBins: [Bool]? = nil,
+        minimumWindowDuration minimumDuration: TimeInterval = TransferFunctionDSP.minimumWindowDuration
     ) -> [TimeInterval] {
         let count = impulseResponse.count
         var arrivals = [TimeInterval](repeating: 0, count: frequencies.count)
@@ -757,7 +813,8 @@ enum TransferFunctionDSP {
                 frequency: frequency,
                 sampleRate: sampleRate,
                 cycles: cycles,
-                validBins: validBins
+                validBins: validBins,
+                minimumDuration: minimumDuration
             )
         }
         var maximumPower = 0.0
@@ -841,11 +898,19 @@ enum TransferFunctionDSP {
         min(maximumTrackedDelay, trackingSearchCycles / frequency)
     }
 
+    /// Backward reach of the arrival search (a positive duration).
+    private static func trackingSearchStart(for frequency: Double) -> TimeInterval {
+        max(trackingPreSearchDuration, trackingSearchEnd(for: frequency))
+    }
+
     private static func clampedArrival(
         _ arrival: TimeInterval,
         frequency: Double
     ) -> TimeInterval {
-        min(trackingSearchEnd(for: frequency), max(-trackingPreSearchDuration, arrival))
+        min(
+            trackingSearchEnd(for: frequency),
+            max(-trackingSearchStart(for: frequency), arrival)
+        )
     }
 
     /// Time of the band-envelope maximum around `frequency` within the
@@ -859,7 +924,8 @@ enum TransferFunctionDSP {
         frequency: Double,
         sampleRate: Double,
         cycles: Double,
-        validBins: [Bool]?
+        validBins: [Bool]?,
+        minimumDuration: TimeInterval
     ) -> (arrival: TimeInterval, power: Double) {
         let count = spectrumReal.count
         let binWidth = sampleRate / Double(count)
@@ -873,14 +939,16 @@ enum TransferFunctionDSP {
             for: frequency,
             sampleRate: sampleRate,
             frameCount: count,
-            cycles: cycles
+            cycles: cycles,
+            minimumDuration: minimumDuration
         )
         let searchEnd = trackingSearchEnd(for: frequency)
+        let searchStart = trackingSearchStart(for: frequency)
         let maximumSpacing = max(
             1,
             Int(min(
                 window / trackingEnvelopeSamplesPerWindow,
-                (searchEnd + trackingPreSearchDuration) / trackingEnvelopeSamplesPerSearch
+                (searchEnd + searchStart) / trackingEnvelopeSamplesPerSearch
             ) * sampleRate)
         )
         var size = 2
@@ -921,7 +989,7 @@ enum TransferFunctionDSP {
         let maximumLag = size / 2 - 1
         let lowerLag = -min(
             maximumLag,
-            Int((trackingPreSearchDuration / lagDuration).rounded(.up))
+            Int((searchStart / lagDuration).rounded(.up))
         )
         let upperLag = min(maximumLag, Int((searchEnd / lagDuration).rounded(.up)))
         // Ties and an empty band keep t* at the aligned IR peak.

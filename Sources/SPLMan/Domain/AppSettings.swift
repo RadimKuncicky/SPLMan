@@ -124,7 +124,8 @@ enum TransferFunctionWindowType: String, CaseIterable, Codable, Identifiable {
     case fixed
     /// Frequency-dependent window that also follows the energy maximum of
     /// each band, so late band energy (crossover, bass reflex, subwoofer
-    /// group delay) stays inside the window.
+    /// group delay) stays inside the window. Because it follows the arrival,
+    /// it is shorter than the fixed window and lets fewer reflections in.
     case tracking
 
     static let `default`: TransferFunctionWindowType = .fixed

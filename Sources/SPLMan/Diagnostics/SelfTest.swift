@@ -2365,7 +2365,11 @@ enum SelfTest {
             var real = 0.0
             var imaginary = 0.0
             for (index, value) in impulseResponse.enumerated() where value != 0 {
-                let phase = -2 * Double.pi * frequency * Double(index) / sampleRate
+                // Indices in the upper half are negative times (circular IR).
+                let signedIndex = index < impulseResponse.count / 2
+                    ? index
+                    : index - impulseResponse.count
+                let phase = -2 * Double.pi * frequency * Double(signedIndex) / sampleRate
                 real += value * cos(phase)
                 imaginary += value * sin(phase)
             }
@@ -2387,7 +2391,7 @@ enum SelfTest {
         var delayedImpulse = [Double](repeating: 0, count: count)
         delayedImpulse[trackedDelaySamples] = 1
         var earlyImpulse = [Double](repeating: 0, count: count)
-        earlyImpulse[count - Int(0.0005 * sampleRate)] = 1
+        earlyImpulse[count - trackedDelaySamples] = 1
         for frequency in [100.0, 1_000, 8_000] {
             let directMagnitude = TransferFunctionDSP.gatedMagnitude(
                 impulseResponse: directImpulse,
@@ -2405,7 +2409,7 @@ enum SelfTest {
                 impulseResponse: earlyImpulse,
                 frequency: frequency,
                 sampleRate: sampleRate,
-                trackedArrival: -0.0005
+                trackedArrival: -0.005
             )
             if abs(directMagnitude - 1) > 1e-9
                 || abs(delayedMagnitude - 1) > 1e-9
@@ -2559,6 +2563,129 @@ enum SelfTest {
                     )
                 )
             }
+        }
+
+        // e) Low-frequency energy arriving 3 ms before the aligned broadband
+        // arrival (for example a closer LF box) is tracked at negative time.
+        // The rising ramp before t* (as long as the 3 ms lead) still trims the
+        // leading half of this σ = 1 ms pulse by about 1 dB, hence 1.5 dB.
+        let earlyDelay = -0.003
+        let earlyFrequency = 400.0
+        var early = (0..<count).map { index -> Double in
+            let signedIndex = index < count / 2 ? index : index - count
+            let time = Double(signedIndex) / sampleRate - earlyDelay
+            let envelope = exp(-0.5 * (time / pulseWidth) * (time / pulseWidth))
+            return envelope * cos(2 * Double.pi * earlyFrequency * time)
+        }
+        early[0] += 1
+        let earlyArrivals = arrivals(early)
+        if earlyArrivals.count == frequencies.count,
+           let earlyIndex = frequencies.indices.min(by: {
+               abs(frequencies[$0] - earlyFrequency) < abs(frequencies[$1] - earlyFrequency)
+           }) {
+            let frequency = frequencies[earlyIndex]
+            let trueLevel = fullLengthDB(early, frequency)
+            let trackedLevel = gatedDB(early, frequency, arrival: earlyArrivals[earlyIndex])
+            let fixedLevel = gatedDB(early, frequency, arrival: 0)
+            var earlyHighFrequencyArrival = 0.0
+            for (index, highFrequency) in frequencies.enumerated() where highFrequency >= 4_000 {
+                earlyHighFrequencyArrival = max(
+                    earlyHighFrequencyArrival,
+                    abs(earlyArrivals[index])
+                )
+            }
+            if abs(earlyArrivals[earlyIndex] - earlyDelay) > 0.000_5
+                || abs(trackedLevel - trueLevel) > 1.5
+                || trueLevel - fixedLevel < 10
+                || earlyHighFrequencyArrival > 0.000_1 {
+                failures.append(
+                    String(
+                        format: "Transfer function tracking window missed an early arrival at %.0f Hz: true %.2f, tracked %.2f, fixed %.2f dB, t* %.4f s, HF t* %.5f s",
+                        frequency,
+                        trueLevel,
+                        trackedLevel,
+                        fixedLevel,
+                        earlyArrivals[earlyIndex],
+                        earlyHighFrequencyArrival
+                    )
+                )
+            }
+        } else {
+            failures.append("Transfer function tracking window returned no early arrival times")
+        }
+
+        // Window cycles and floors per window type.
+        let expectedTrackingCycles: [TransferFunctionSmoothing: Double] = [
+            .oneFortyEighth: 24, .oneTwentyFourth: 12, .oneTwelfth: 6,
+            .oneSixth: 3, .oneThird: 3, .oneOctave: 3,
+        ]
+        for smoothing in TransferFunctionSmoothing.allCases {
+            if TransferFunctionDSP.windowCycles(for: smoothing, windowType: .fixed)
+                != TransferFunctionDSP.windowCycles(for: smoothing)
+                || TransferFunctionDSP.windowCycles(for: smoothing, windowType: .tracking)
+                != expectedTrackingCycles[smoothing] {
+                failures.append(
+                    "Transfer function window cycles were wrong for 1/\(smoothing.bandsPerOctave) smoothing"
+                )
+            }
+        }
+        if TransferFunctionDSP.shortestWindowDuration(for: .fixed)
+            != TransferFunctionDSP.minimumWindowDuration
+            || TransferFunctionDSP.shortestWindowDuration(for: .tracking) != 0.001 {
+            failures.append("Transfer function shortest window durations were wrong")
+        }
+
+        // f) A reflection 1.5 ms after the direct sound is kept out of the
+        // short tracking window at 6-12 kHz but combs the fixed window.
+        guard let fullScale = SpectrogramFrequencyScale(
+            sampleRate: sampleRate,
+            frameCount: count,
+            range: .full
+        ) else {
+            failures.append("Transfer function full-range scale was invalid")
+            return
+        }
+        let fullFrequencies = TransferFunctionDSP.gridFrequencies(for: fullScale)
+        let shortCycles = TransferFunctionDSP.windowCycles(for: .default, windowType: .tracking)
+        let shortMinimum = TransferFunctionDSP.shortestWindowDuration(for: .tracking)
+        var closeReflection = [Double](repeating: 0, count: count)
+        closeReflection[0] = 1
+        closeReflection[Int(0.0015 * sampleRate)] = 0.5
+        let closeArrivals = TransferFunctionDSP.trackedArrivalTimes(
+            impulseResponse: closeReflection,
+            frequencies: fullFrequencies,
+            sampleRate: sampleRate,
+            cycles: shortCycles,
+            minimumWindowDuration: shortMinimum
+        )
+        var shortDeviation = 0.0
+        var fixedMinimum = Double.infinity
+        var fixedMaximum = -Double.infinity
+        for (index, frequency) in fullFrequencies.enumerated()
+        where frequency >= 6_000 && frequency <= 12_000 && index < closeArrivals.count {
+            let shortLevel = 20 * log10(max(1e-20, TransferFunctionDSP.gatedMagnitude(
+                impulseResponse: closeReflection,
+                frequency: frequency,
+                sampleRate: sampleRate,
+                cycles: shortCycles,
+                trackedArrival: closeArrivals[index],
+                minimumWindowDuration: shortMinimum
+            )))
+            let fixedLevel = gatedDB(closeReflection, frequency, arrival: 0)
+            shortDeviation = max(shortDeviation, abs(shortLevel))
+            fixedMinimum = min(fixedMinimum, fixedLevel)
+            fixedMaximum = max(fixedMaximum, fixedLevel)
+        }
+        if closeArrivals.count != fullFrequencies.count
+            || shortDeviation > 0.3
+            || !(fixedMaximum - fixedMinimum > 2) {
+            failures.append(
+                String(
+                    format: "Transfer function short tracking window let a close reflection in: %.2f dB, fixed ripple %.2f dB",
+                    shortDeviation,
+                    fixedMaximum - fixedMinimum
+                )
+            )
         }
 
         // End to end: a delayed broadband measurement stays valid and keeps its gain.
