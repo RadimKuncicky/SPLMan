@@ -1,5 +1,11 @@
 # SPL Man
 
+> **Archived.** SPL Man continues as **SPL Man 2** (Windows, macOS, Linux) in the
+> [SuperSPLMan](https://github.com/RadimKuncicky/SuperSPLMan) repository (`splman/`), on the
+> measurement core it shares with SuperSPLMan. Its CSV files keep this version's columns and row
+> types. The measurement audit continues there as `docs/splman-audit.md`. This Swift version
+> receives no further changes.
+
 SPL Man is a native macOS sound level meter for live sound workflows, designed
 for wide 1920 × 480 displays. It provides calibrated A-, C-, and Z-weighted
 measurements, rolling Leq metrics, peak monitoring, spectrogram and transfer
