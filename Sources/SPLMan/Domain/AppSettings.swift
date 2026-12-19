@@ -118,10 +118,36 @@ enum TransferFunctionSmoothing: Int, CaseIterable, Codable, Identifiable {
     }
 }
 
+/// Impulse-response time window of the transfer-function magnitude.
+enum TransferFunctionWindowType: String, CaseIterable, Codable, Identifiable {
+    /// Classic frequency-dependent window anchored at the aligned IR peak.
+    case fixed
+    /// Frequency-dependent window that also follows the energy maximum of
+    /// each band, so late band energy (crossover, bass reflex, subwoofer
+    /// group delay) stays inside the window. Because it follows the arrival,
+    /// it is shorter than the fixed window and lets fewer reflections in.
+    case tracking
+
+    static let `default`: TransferFunctionWindowType = .fixed
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fixed: L10n.text("Pevné FDW")
+        case .tracking: L10n.text("Sledující maximum")
+        }
+    }
+}
+
 enum AnalysisDisplayMode: String, CaseIterable, Codable, Identifiable {
     case spectrogram
     case transferFunction
     case combined
+    case meterBridge
+    /// The mixing console's real-time analyzer.
+    case rta
+    case wireless
     case none
 
     var id: String { rawValue }
@@ -131,8 +157,15 @@ enum AnalysisDisplayMode: String, CaseIterable, Codable, Identifiable {
         case .spectrogram: L10n.text("Spektrogram")
         case .transferFunction: L10n.text("Přenosová charakteristika")
         case .combined: L10n.text("Přenosová charakteristika a spektrogram")
+        case .meterBridge: L10n.text("Meter bridge")
+        case .rta: L10n.text("RTA mixpultu")
+        case .wireless: L10n.text("Bezdrátové mikrofony")
         case .none: L10n.text("Nic")
         }
+    }
+
+    var usesAudioAnalysis: Bool {
+        showsSpectrogram || showsTransferFunction
     }
 
     var showsSpectrogram: Bool {
@@ -147,7 +180,10 @@ enum AnalysisDisplayMode: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .spectrogram: .transferFunction
         case .transferFunction: .combined
-        case .combined: .none
+        case .combined: .meterBridge
+        case .meterBridge: .rta
+        case .rta: .wireless
+        case .wireless: .none
         case .none: .spectrogram
         }
     }
@@ -170,6 +206,7 @@ struct SpectrogramSettings: Codable, Equatable {
     var dynamicRangeDB = defaultDynamicRangeDB
     var transferFunctionRangeDB = defaultTransferFunctionRangeDB
     var transferFunctionSmoothing: TransferFunctionSmoothing = .default
+    var transferFunctionWindow: TransferFunctionWindowType = .default
     var referenceChannel: Int?
 
     private enum CodingKeys: String, CodingKey {
@@ -184,6 +221,7 @@ struct SpectrogramSettings: Codable, Equatable {
         case dynamicRangeDB
         case transferFunctionRangeDB
         case transferFunctionSmoothing
+        case transferFunctionWindow
         case isTransferFunctionEnabled
         case referenceChannel
     }
@@ -198,6 +236,7 @@ struct SpectrogramSettings: Codable, Equatable {
         dynamicRangeDB: Double = defaultDynamicRangeDB,
         transferFunctionRangeDB: Double = defaultTransferFunctionRangeDB,
         transferFunctionSmoothing: TransferFunctionSmoothing = .default,
+        transferFunctionWindow: TransferFunctionWindowType = .default,
         referenceChannel: Int? = nil
     ) {
         self.displayMode = displayMode
@@ -211,12 +250,15 @@ struct SpectrogramSettings: Codable, Equatable {
             transferFunctionRangeDB
         )
         self.transferFunctionSmoothing = transferFunctionSmoothing
+        self.transferFunctionWindow = transferFunctionWindow
         self.referenceChannel = referenceChannel
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        if let displayMode = try container.decodeIfPresent(
+        // An unknown mode (for example from a newer version) falls back to the
+        // flags every version writes, instead of resetting every analysis setting.
+        if let displayMode = try? container.decodeIfPresent(
             AnalysisDisplayMode.self,
             forKey: .displayMode
         ) {
@@ -269,6 +311,11 @@ struct SpectrogramSettings: Codable, Equatable {
             TransferFunctionSmoothing.self,
             forKey: .transferFunctionSmoothing
         )) ?? .default
+        // Likewise an unknown window type falls back to the default.
+        transferFunctionWindow = (try? container.decodeIfPresent(
+            TransferFunctionWindowType.self,
+            forKey: .transferFunctionWindow
+        )) ?? .default
         referenceChannel = try container.decodeIfPresent(Int.self, forKey: .referenceChannel)
     }
 
@@ -285,6 +332,7 @@ struct SpectrogramSettings: Codable, Equatable {
         try container.encode(dynamicRangeDB, forKey: .dynamicRangeDB)
         try container.encode(transferFunctionRangeDB, forKey: .transferFunctionRangeDB)
         try container.encode(transferFunctionSmoothing, forKey: .transferFunctionSmoothing)
+        try container.encode(transferFunctionWindow, forKey: .transferFunctionWindow)
         try container.encodeIfPresent(referenceChannel, forKey: .referenceChannel)
     }
 
@@ -316,6 +364,8 @@ struct PersistedSettings: Codable, Equatable {
     var calibrations: [CalibrationKey: CalibrationRecord] = [:]
     var thresholds = VisualThresholds()
     var spectrogram = SpectrogramSettings()
+    var mixer = MixerSettings()
+    var wireless = WirelessSettings()
 
     private enum CodingKeys: String, CodingKey {
         case input
@@ -323,6 +373,8 @@ struct PersistedSettings: Codable, Equatable {
         case calibrations
         case thresholds
         case spectrogram
+        case mixer
+        case wireless
     }
 
     init() {}
@@ -343,6 +395,10 @@ struct PersistedSettings: Codable, Equatable {
             ?? VisualThresholds()
         spectrogram = (try? container.decodeIfPresent(SpectrogramSettings.self, forKey: .spectrogram))
             ?? SpectrogramSettings()
+        mixer = (try? container.decodeIfPresent(MixerSettings.self, forKey: .mixer))
+            ?? MixerSettings()
+        wireless = (try? container.decodeIfPresent(WirelessSettings.self, forKey: .wireless))
+            ?? WirelessSettings()
     }
 }
 

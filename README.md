@@ -62,8 +62,8 @@ is not shown for it.
 ## Analysis
 
 The analysis section of Settings selects what is displayed: the spectrogram, the
-transfer function, both, or nothing (the default). Neither view affects the
-measured values.
+transfer function, both, the meter bridge of a connected mixing console, or
+nothing (the default). None of these views affects the measured values.
 
 ### Spectrogram
 
@@ -92,6 +92,74 @@ and is averaged over 5 seconds.
   reference lines every 6 dB
 - Coherence: the trace fades out where coherence drops below 0.8, reaching its
   minimum at 0.3, so unreliable parts of the curve are easy to recognize
+
+## Mixing console meter bridge
+
+SPL Man can show the level meters of a mixing console behind the measurements.
+Behringer WING consoles and Behringer X32 / Midas M32 consoles are supported
+through the small built-in `WingKit` and `X32Kit` libraries; the application is
+structured so that other consoles can be added as further drivers.
+
+Under **Mixing console** in Settings, select the console type. Leave the address
+empty to find the console on the network automatically, or enter its IP address
+if it is on another network or automatic discovery does not find it. While this
+page is open, SPL Man lists every WING, X32 and M32 that answers on the network;
+choosing one sets the console type and makes SPL Man connect only to that
+console (a WING is recognized by its serial number, an X32 or M32 by its network
+name and model). If the chosen console is not on the network, SPL Man keeps
+looking for it and does not connect to any other console. **Automatic – first
+one found** connects to the first console that answers, and an entered address
+takes precedence over the list. Then select
+**Meter bridge** in the analysis section or with the analysis button on the
+display. The console connection only reads data and never changes the console.
+
+Once configured, SPL Man connects by itself at launch. If the console is not
+available or the connection is lost, it retries about every 5 seconds without
+showing any messages; the current state is shown in Settings. On first use,
+macOS asks for permission to access the local network.
+
+Each part of the console, such as channels, aux, buses, mains, matrices, inputs,
+and outputs, is shown as a separate section, and sections can be switched on or
+off in Settings. On a WING, DCAs are available as well, and of the physical inputs
+and outputs only the local connectors are shown by default. WING strips have a
+left and a right bar, because every WING strip can be stereo; X32 strips have one
+bar, except main LR and the effect returns. The sections wrap into two rows when
+one row would make the bars too narrow. Bars are green below -18 dB, yellow from
+-18 dB, and red from 0 dB.
+
+## Wireless microphones
+
+SPL Man can show the channels of Shure wireless receivers behind the
+measurements: the channel name, the transmitter's battery, the audio level, and
+the received signal strength. SLX-D, SLX-D+ (including the quad SLXD4Q+) and ULX-D
+receivers are read through the small built-in `ShureKit` library, based on Shure's
+published command strings. QLX-D
+receivers use the same commands as ULX-D, but this has not been checked against a
+Shure document.
+
+Under **Wireless microphones** in Settings, switch on monitoring, then select
+**Wireless microphones** in the analysis section or with the analysis button on
+the display. Receivers are found in three ways:
+
+- **Automatically:** SPL Man listens for what receivers announce on the network
+  (SLP multicast on 239.255.254.253, port 8427). Shure does not document this for
+  third parties and it has only been described for QLX-D, so other models may not
+  appear this way.
+- **By address:** enter the IP addresses of receivers, separated by commas.
+- **By scanning:** **Scan Network** asks every address in the Mac's /24 subnet for
+  its model on TCP port 2202. It runs only when you press the button, because it
+  contacts every device on the network.
+
+The connection only reads data and never changes a receiver. For that reason it
+requests levels about 8 times per second instead of using the receiver's own
+metering, which would have to be switched on with a setting. Receivers that are
+lost keep their column, marked as offline, and are retried about every 5 seconds.
+
+The audio bar is green below -18 dBFS, yellow from -18 dBFS, and red at 0 dBFS. The
+signal bar shows -100 to -40 dBm, and is red below -85 dBm, yellow below -70 dBm,
+and green above; these thresholds are a practical guide, not a Shure specification.
+Other Shure models, such as Axient Digital, are not supported: discovery and
+scanning skip them, and an address entered for one is listed as not supported.
 
 ## Recording, sessions, and history
 

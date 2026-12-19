@@ -55,8 +55,18 @@ final class MeterModel: ObservableObject {
                     displayedMetrics: settings.displayedMetrics
                 )
             }
+            let includesRTA = settings.spectrogram.displayMode == .rta
+            if oldValue.mixer != settings.mixer
+                || (oldValue.spectrogram.displayMode == .rta) != includesRTA {
+                mixerBridge.apply(settings.mixer, includeRTA: includesRTA)
+            }
+            if oldValue.wireless != settings.wireless {
+                wirelessMonitor.apply(settings.wireless)
+            }
             if oldValue.spectrogram.displayMode != settings.spectrogram.displayMode {
-                engine.setSpectrogramCaptureEnabled(settings.spectrogram.displayMode != .none)
+                engine.setSpectrogramCaptureEnabled(
+                    settings.spectrogram.displayMode.usesAudioAnalysis
+                )
                 clearSpectrogramHistory()
             } else if oldValue.spectrogram.frequencyRange
                 != settings.spectrogram.frequencyRange {
@@ -72,6 +82,11 @@ final class MeterModel: ObservableObject {
             }
         }
     }
+
+    let mixerBridge: MixerBridgeModel
+    /// Runs only while Settings shows the console page.
+    let mixerScanner: MixerScanner
+    let wirelessMonitor: WirelessMonitorModel
 
     private let store: SettingsStore
     private let recordingErrorStore: RecordingErrorStore
@@ -97,6 +112,9 @@ final class MeterModel: ObservableObject {
 
     init(store: SettingsStore = SettingsStore()) {
         self.store = store
+        mixerBridge = MixerBridgeModel()
+        mixerScanner = MixerScanner()
+        wirelessMonitor = WirelessMonitorModel()
         recordingErrorStore = RecordingErrorStore()
         historyStore = RecordingHistoryStore()
         settings = store.load()
@@ -104,7 +122,19 @@ final class MeterModel: ObservableObject {
         recordingMetadata = historyStore.loadMetadata()
         alarmSettings = historyStore.loadAlarmSettings()
         recordingHistory = historyStore.loadHistory()
-        engine.setSpectrogramCaptureEnabled(settings.spectrogram.displayMode != .none)
+        if [.meterBridge, .rta].contains(settings.spectrogram.displayMode),
+           settings.mixer.kind == .none {
+            settings.spectrogram.displayMode = .none
+        }
+        if settings.spectrogram.displayMode == .wireless, !settings.wireless.isEnabled {
+            settings.spectrogram.displayMode = .none
+        }
+        engine.setSpectrogramCaptureEnabled(settings.spectrogram.displayMode.usesAudioAnalysis)
+        mixerBridge.apply(
+            settings.mixer,
+            includeRTA: settings.spectrogram.displayMode == .rta
+        )
+        wirelessMonitor.apply(settings.wireless)
         refreshDevices()
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.consumeAudioSnapshot() }
@@ -210,7 +240,86 @@ final class MeterModel: ObservableObject {
     }
 
     func cycleAnalysisDisplayMode() {
-        setAnalysisDisplayMode(settings.spectrogram.displayMode.next)
+        let available = availableAnalysisDisplayModes
+        var mode = settings.spectrogram.displayMode.next
+        while !available.contains(mode) {
+            mode = mode.next
+        }
+        setAnalysisDisplayMode(mode)
+    }
+
+    /// The meter bridge and the console's analyzer are offered only once a
+    /// mixing console is configured, and the wireless view only once monitoring
+    /// is switched on.
+    var availableAnalysisDisplayModes: [AnalysisDisplayMode] {
+        AnalysisDisplayMode.allCases.filter {
+            switch $0 {
+            case .meterBridge, .rta: settings.mixer.kind != .none
+            case .wireless: settings.wireless.isEnabled
+            case .spectrogram, .transferFunction, .combined, .none: true
+            }
+        }
+    }
+
+    func setWirelessEnabled(_ isEnabled: Bool) {
+        guard settings.wireless.isEnabled != isEnabled else { return }
+        settings.wireless.isEnabled = isEnabled
+        if !isEnabled, settings.spectrogram.displayMode == .wireless {
+            settings.spectrogram.displayMode = .none
+        }
+    }
+
+    func setWirelessAddresses(_ addresses: String) {
+        let trimmed = addresses.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard settings.wireless.addresses != trimmed else { return }
+        settings.wireless.addresses = trimmed
+    }
+
+    func setMixerKind(_ kind: MixerKind) {
+        guard settings.mixer.kind != kind else { return }
+        var mixer = settings.mixer
+        mixer.kind = kind
+        // A selected console of another type cannot be used.
+        if mixer.preferredConsole?.kind != kind {
+            mixer.preferredConsole = nil
+        }
+        settings.mixer = mixer
+        if kind == .none, [.meterBridge, .rta].contains(settings.spectrogram.displayMode) {
+            settings.spectrogram.displayMode = .none
+        }
+    }
+
+    func setMixerAddress(_ address: String) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard settings.mixer.address != trimmed else { return }
+        settings.mixer.address = trimmed
+    }
+
+    /// Connects only to this console from now on. Its type becomes the console
+    /// type, and an entered address, which would take precedence, is cleared.
+    func selectMixerConsole(_ console: DiscoveredMixer) {
+        guard console.kind != .none else { return }
+        var mixer = settings.mixer
+        mixer.kind = console.kind
+        mixer.preferredConsole = PreferredMixer(console)
+        mixer.address = ""
+        guard mixer != settings.mixer else { return }
+        settings.mixer = mixer
+    }
+
+    /// Connects to the first console found again, which also needs an entered
+    /// address cleared.
+    func clearMixerConsoleSelection() {
+        var mixer = settings.mixer
+        mixer.preferredConsole = nil
+        mixer.address = ""
+        guard mixer != settings.mixer else { return }
+        settings.mixer = mixer
+    }
+
+    func setMixerSection(_ section: MixerMeterSectionDescriptor, isVisible: Bool) {
+        guard settings.mixer.isVisible(section) != isVisible else { return }
+        settings.mixer.setVisible(section, isVisible)
     }
 
     func selectReferenceChannel(_ channel: Int?) {
@@ -321,6 +430,9 @@ final class MeterModel: ObservableObject {
     func shutdown() {
         timer?.invalidate()
         timer = nil
+        mixerBridge.shutdown()
+        mixerScanner.stop()
+        wirelessMonitor.shutdown()
         stopRecording(waitUntilClosed: true, finalStatus: .interrupted)
         for closingLogger in closingLoggers {
             closingLogger.stop(waitUntilClosed: true)
@@ -453,7 +565,7 @@ final class MeterModel: ObservableObject {
 
     private func consumeAnalysisSignalFrames() {
         let displayMode = settings.spectrogram.displayMode
-        guard displayMode != .none else { return }
+        guard displayMode.usesAudioAnalysis else { return }
         let frames = engine.takeAnalysisSignalFrames()
         guard !frames.isEmpty else { return }
         let frequencyRange = settings.spectrogram.frequencyRange
@@ -502,17 +614,20 @@ final class MeterModel: ObservableObject {
                 )
             }
             let smoothing = settings.spectrogram.transferFunctionSmoothing
+            let windowType = settings.spectrogram.transferFunctionWindow
             transferFunctionAnalyzer.analyze(
                 transferFrames,
                 range: frequencyRange,
-                smoothing: smoothing
+                smoothing: smoothing,
+                windowType: windowType
             ) { [weak self] analysis in
                 guard let self,
                       self.isRunning,
                       self.settings.spectrogram.displayMode.showsTransferFunction,
                       self.activeReferenceChannel != nil,
                       self.settings.spectrogram.frequencyRange == frequencyRange,
-                      self.settings.spectrogram.transferFunctionSmoothing == smoothing
+                      self.settings.spectrogram.transferFunctionSmoothing == smoothing,
+                      self.settings.spectrogram.transferFunctionWindow == windowType
                 else { return }
                 self.transferFunctionAnalysis = self.transferFunctionDisplayState.update(
                     with: analysis,

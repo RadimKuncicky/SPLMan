@@ -9,8 +9,28 @@ let package = Package(
         .executable(name: "SPLMan", targets: ["SPLMan"])
     ],
     targets: [
+        .target(name: "ConsoleSockets"),
+        .target(
+            name: "WingKit",
+            dependencies: ["ConsoleSockets"],
+            linkerSettings: [
+                .linkedFramework("Network")
+            ]
+        ),
+        .target(
+            name: "X32Kit",
+            dependencies: ["ConsoleSockets"]
+        ),
+        .target(
+            name: "ShureKit",
+            dependencies: ["ConsoleSockets"],
+            linkerSettings: [
+                .linkedFramework("Network")
+            ]
+        ),
         .executableTarget(
             name: "SPLMan",
+            dependencies: ["WingKit", "X32Kit", "ShureKit"],
             resources: [.process("Resources")],
             linkerSettings: [
                 .linkedFramework("AppKit"),

@@ -39,6 +39,30 @@ struct MeterView: View {
                     .allowsHitTesting(false)
                 }
 
+                if model.settings.spectrogram.displayMode == .meterBridge {
+                    MixerBridgeView(bridge: model.mixerBridge)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+
+                if model.settings.spectrogram.displayMode == .rta {
+                    // Its header and notice stay readable by accessibility.
+                    MixerRTAView(
+                        bridge: model.mixerBridge,
+                        bandFrequencies: model.settings.mixer.kind.rtaBandFrequencies
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                }
+
+                if model.settings.spectrogram.displayMode == .wireless {
+                    WirelessMonitorView(monitor: model.wirelessMonitor)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+
                 HStack(spacing: 0) {
                     ForEach(model.settings.displayedMetrics) { metric in
                         MetricColumn(
@@ -733,6 +757,9 @@ private struct ClockColumn: View {
         case .spectrogram: "waveform"
         case .transferFunction: "waveform.path.ecg"
         case .combined: "waveform.path.ecg"
+        case .meterBridge: "slider.vertical.3"
+        case .rta: "chart.bar"
+        case .wireless: "antenna.radiowaves.left.and.right"
         case .none: "eye.slash"
         }
     }
@@ -742,6 +769,9 @@ private struct ClockColumn: View {
         case .spectrogram: "SPEC"
         case .transferFunction: "TF"
         case .combined: "TF+SPEC"
+        case .meterBridge: "MTR"
+        case .rta: "RTA"
+        case .wireless: "MIC"
         case .none: "—"
         }
     }

@@ -8,6 +8,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case input
     case display
     case analysis
+    case mixer
+    case wireless
     case alerts
     case recording
 
@@ -18,6 +20,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .input: L10n.text("Vstup a kalibrace")
         case .display: L10n.text("Zobrazená měření")
         case .analysis: L10n.text("Analýza")
+        case .mixer: L10n.text("Mixpult")
+        case .wireless: L10n.text("Bezdrátové mikrofony")
         case .alerts: L10n.text("Upozornění a alarmy")
         case .recording: L10n.text("Záznam a historie")
         }
@@ -28,6 +32,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .input: "mic"
         case .display: "rectangle.split.3x1"
         case .analysis: "waveform"
+        case .mixer: "slider.vertical.3"
+        case .wireless: "antenna.radiowaves.left.and.right"
         case .alerts: "bell"
         case .recording: "record.circle"
         }
@@ -40,6 +46,9 @@ struct SettingsView: View {
     @AppStorage("SettingsView.selectedSection") private var selection: SettingsSection = .input
     @State private var draggedMetric: Metric?
     @State private var isAnalysisNotesPresented = false
+    /// Bumped when a console is chosen from the list, which must win over an
+    /// address still being typed.
+    @State private var mixerAddressDiscardRevision = 0
 
     private static let instantMetrics: [Metric] = [.aSlow, .cSlow, .lafMax, .lcPeak]
     private static let oneSecondMetrics: [Metric] = [
@@ -127,7 +136,7 @@ struct SettingsView: View {
             return !model.isRunning || model.selectedCalibration == nil ? .orange : nil
         case .recording:
             return model.isRecording ? .red : nil
-        case .display, .analysis, .alerts:
+        case .display, .analysis, .mixer, .wireless, .alerts:
             return nil
         }
     }
@@ -138,6 +147,8 @@ struct SettingsView: View {
         case .input: scrolling { inputSection }
         case .display: scrolling { displaySection }
         case .analysis: scrolling { analysisSection }
+        case .mixer: scrolling { mixerSection }
+        case .wireless: scrolling { wirelessSection }
         case .alerts: scrolling { alertsSection }
         case .recording: recordingSection
         }
@@ -369,7 +380,7 @@ struct SettingsView: View {
         HStack(alignment: .top, spacing: 16) {
             settingsGroup(L10n.text("Zobrazení analýzy")) {
                 Picker(L10n.text("Zobrazení analýzy"), selection: analysisDisplayModeBinding) {
-                    ForEach(AnalysisDisplayMode.allCases) { mode in
+                    ForEach(model.availableAnalysisDisplayModes) { mode in
                         Text(mode.title).tag(mode)
                     }
                 }
@@ -436,11 +447,27 @@ struct SettingsView: View {
                             .labelsHidden()
                             .fixedSize()
                         }
+
+                        settingRow(L10n.text("Časové okno")) {
+                            Picker(
+                                L10n.text("Časové okno"),
+                                selection: $model.settings.spectrogram.transferFunctionWindow
+                            ) {
+                                ForEach(TransferFunctionWindowType.allCases) { windowType in
+                                    Text(windowType.title).tag(windowType)
+                                }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
                     }
                 }
 
                 if model.settings.spectrogram.displayMode.showsTransferFunction {
                     caption(L10n.text("Křivka používá průběžné zarovnání impulsní odezvy a frekvenčně závislé časové okno."))
+                    if model.settings.spectrogram.transferFunctionWindow == .tracking {
+                        caption(L10n.text("Sledující okno se v každém pásmu posouvá za energetickým maximem, takže zachová i zpožděnou energii výhybky, basreflexu nebo subwooferu."))
+                    }
                 }
             }
 
@@ -520,6 +547,120 @@ struct SettingsView: View {
                     }
                     .padding(16)
                     .frame(width: 380)
+                }
+            }
+        }
+    }
+
+    // MARK: - Mixing console
+
+    private var mixerSection: some View {
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 16) {
+                mixerConnectionGroup
+                settingsGroup(L10n.text("Mixpulty na síti")) {
+                    MixerConsoleList(
+                        scanner: model.mixerScanner,
+                        settings: model.settings.mixer,
+                        select: { console in
+                            model.selectMixerConsole(console)
+                            mixerAddressDiscardRevision += 1
+                        },
+                        selectAutomatic: {
+                            model.clearMixerConsoleSelection()
+                            mixerAddressDiscardRevision += 1
+                        }
+                    )
+                    caption(L10n.text("Vyberte mixpult, ke kterému se má aplikace připojovat. WING se pozná podle sériového čísla, X32 a M32 podle názvu v síti a modelu. Dokud je mixpult vybraný, aplikace se k žádnému jinému nepřipojí."))
+                }
+            }
+
+            if model.settings.mixer.kind != .none {
+                settingsGroup(L10n.text("Sekce meter bridge")) {
+                    LazyVGrid(
+                        columns: Array(
+                            repeating: GridItem(.flexible(), alignment: .leading),
+                            count: 3
+                        ),
+                        alignment: .leading,
+                        spacing: 6
+                    ) {
+                        ForEach(model.settings.mixer.kind.sections) { section in
+                            Toggle(section.title, isOn: mixerSectionBinding(section))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+        }
+        // The network is scanned only while this page is shown.
+        .onAppear { model.mixerScanner.start() }
+        .onDisappear { model.mixerScanner.stop() }
+    }
+
+    private var mixerConnectionGroup: some View {
+        settingsGroup(L10n.text("Připojení mixpultu")) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                settingRow(L10n.text("Typ")) {
+                    Picker(L10n.text("Typ"), selection: mixerKindBinding) {
+                        ForEach(MixerKind.allCases) { kind in
+                            Text(kind.title).tag(kind)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                if model.settings.mixer.kind != .none {
+                    settingRow(L10n.text("Adresa")) {
+                        MixerAddressField(
+                            address: model.settings.mixer.address,
+                            commit: model.setMixerAddress,
+                            discardRevision: mixerAddressDiscardRevision
+                        )
+                        .frame(maxWidth: 220)
+                    }
+                }
+            }
+
+            MixerStatusLine(bridge: model.mixerBridge)
+
+            if model.settings.mixer.kind != .none {
+                caption(L10n.text("Prázdná adresa znamená automatické vyhledání v síti. Pokud se mixpult nenajde, zadejte jeho IP adresu a v Nastavení systému povolte přístup k místní síti."))
+                if model.settings.mixer.connectionAddress != nil {
+                    caption(L10n.text("Zadaná adresa má přednost před výběrem ze seznamu mixpultů na síti."))
+                }
+            }
+        }
+    }
+
+    // MARK: - Wireless microphones
+
+    private var wirelessSection: some View {
+        HStack(alignment: .top, spacing: 16) {
+            settingsGroup(L10n.text("Přijímače Shure")) {
+                Toggle(L10n.text("Sledovat bezdrátové mikrofony"), isOn: wirelessEnabledBinding)
+
+                if model.settings.wireless.isEnabled {
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                        settingRow(L10n.text("Adresy")) {
+                            MixerAddressField(
+                                address: model.settings.wireless.addresses,
+                                commit: model.setWirelessAddresses
+                            )
+                            .frame(maxWidth: 300)
+                        }
+                    }
+                    WirelessScanButton(
+                        monitor: model.wirelessMonitor,
+                        scan: model.wirelessMonitor.scanNetwork
+                    )
+                    caption(L10n.text("Přijímače ULX-D, SLX-D a QLX-D se hledají automaticky podle toho, co samy oznamují v síti. Pokud se některý nenajde, zadejte jeho IP adresu (více adres oddělte čárkou) nebo prohledejte síť: aplikace se pak zeptá všech adres ve vaší podsíti /24 na portu 2202. Z přijímačů se jen čte a nic se v nich nemění."))
+                }
+            }
+
+            if model.settings.wireless.isEnabled {
+                settingsGroup(L10n.text("Nalezené přijímače")) {
+                    WirelessReceiverList(monitor: model.wirelessMonitor)
                 }
             }
         }
@@ -766,6 +907,27 @@ struct SettingsView: View {
         )
     }
 
+    private var mixerKindBinding: Binding<MixerKind> {
+        Binding(
+            get: { model.settings.mixer.kind },
+            set: model.setMixerKind
+        )
+    }
+
+    private func mixerSectionBinding(_ section: MixerMeterSectionDescriptor) -> Binding<Bool> {
+        Binding(
+            get: { model.settings.mixer.isVisible(section) },
+            set: { model.setMixerSection(section, isVisible: $0) }
+        )
+    }
+
+    private var wirelessEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { model.settings.wireless.isEnabled },
+            set: model.setWirelessEnabled
+        )
+    }
+
     private var referenceChannelBinding: Binding<Int?> {
         Binding(
             get: { model.settings.spectrogram.referenceChannel },
@@ -839,6 +1001,279 @@ struct SettingsView: View {
             }
             .padding(8)
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        }
+    }
+}
+
+/// Commits when editing ends, so typing does not restart the connection.
+private struct MixerAddressField: View {
+    let address: String
+    let commit: (String) -> Void
+    /// A change drops an uncommitted draft for the stored address, so it is
+    /// not committed later, for example when focus leaves the field.
+    var discardRevision = 0
+
+    @State private var draft = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField("", text: $draft, prompt: Text(L10n.text("Automaticky")))
+            .labelsHidden()
+            .focused($isFocused)
+            .onAppear { draft = address }
+            .onSubmit { commit(draft) }
+            .onChange(of: isFocused) { focused in
+                if !focused { commit(draft) }
+            }
+            .onChange(of: address) { newValue in
+                if !isFocused { draft = newValue }
+            }
+            .onChange(of: discardRevision) { _ in
+                draft = address
+            }
+            .onDisappear { commit(draft) }
+    }
+}
+
+private struct MixerStatusLine: View {
+    @ObservedObject var bridge: MixerBridgeModel
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 8, height: 8)
+            Text(statusText)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var statusColor: Color {
+        switch bridge.phase {
+        case .connected:
+            return .green
+        case .invalidAddress:
+            return .orange
+        case .disabled, .noSectionsSelected, .connecting, .waitingToRetry:
+            return .secondary
+        }
+    }
+
+    private var statusText: String {
+        switch bridge.phase {
+        case .disabled:
+            return L10n.text("Mixpult není nastaven.")
+        case .noSectionsSelected:
+            return MixerBridgeNotice.noSections
+        case .invalidAddress:
+            return MixerBridgeNotice.invalidAddress
+        case .connecting:
+            if let target = bridge.target {
+                return MixerBridgeNotice.searching(for: target)
+            }
+            return L10n.text("Hledám mixpult…")
+        case .waitingToRetry:
+            if let target = bridge.target {
+                return MixerBridgeNotice.unavailable(target)
+            }
+            return L10n.text("Mixpult není dostupný. Připojení se opakuje automaticky.")
+        case .connected(let identity):
+            let description = identity.name.isEmpty
+                ? identity.address
+                : "\(identity.name) (\(identity.address))"
+            return L10n.format("Připojeno: %@", description)
+        }
+    }
+}
+
+/// Every console found on the network, of every supported type, to choose the
+/// one the application connects to.
+private struct MixerConsoleList: View {
+    @ObservedObject var scanner: MixerScanner
+    let settings: MixerSettings
+    let select: (DiscoveredMixer) -> Void
+    let selectAutomatic: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if settings.kind != .none {
+                row(isSelected: usesList && settings.preferredConsole == nil, action: selectAutomatic) {
+                    Text(L10n.text("Automaticky – první nalezený"))
+                        .lineLimit(1)
+                }
+            }
+            if let preferred = settings.preferredConsole,
+               !scanner.consoles.contains(where: { preferred.matches($0) }) {
+                // Not a button: there is nothing to connect to until it is found.
+                rowContent(isSelected: usesList) {
+                    label(
+                        kind: preferred.kind,
+                        name: preferred.name,
+                        model: preferred.model,
+                        address: preferred.address,
+                        serial: preferred.serial
+                    )
+                    Text(L10n.text("Nenalezen v síti"))
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+            }
+            ForEach(scanner.consoles) { console in
+                row(
+                    isSelected: usesList && settings.preferredConsole?.matches(console) == true,
+                    action: { select(console) }
+                ) {
+                    label(
+                        kind: console.kind,
+                        name: console.name,
+                        model: console.model,
+                        address: console.address,
+                        serial: console.serial
+                    )
+                }
+            }
+            if scanner.consoles.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L10n.text("Hledám mixpulty…"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    /// An entered address takes precedence over the list, so nothing in it is
+    /// marked as in use.
+    private var usesList: Bool { settings.connectionAddress == nil }
+
+    private func row<Content: View>(
+        isSelected: Bool,
+        action: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let rowView = rowContent(isSelected: isSelected, content: content)
+        return Button(action: action) {
+            rowView
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func rowContent<Content: View>(
+        isSelected: Bool,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .frame(width: 18)
+            content()
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+        )
+        .contentShape(Rectangle())
+    }
+
+    /// The name, or what identifies a console without one, then the rest.
+    private func label(
+        kind: MixerKind,
+        name: String,
+        model: String,
+        address: String,
+        serial: String
+    ) -> some View {
+        let candidates = [name, model, address].map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let title = candidates.first(where: { !$0.isEmpty }) ?? kind.title
+        var parts = [kind.title] + candidates.dropFirst().filter { !$0.isEmpty && $0 != title }
+        let trimmedSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSerial.isEmpty { parts.append("S/N \(trimmedSerial)") }
+        let detail = parts.filter { $0 != title }.joined(separator: " · ")
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(verbatim: title)
+                .lineLimit(1)
+            Text(verbatim: detail)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+}
+
+private struct WirelessScanButton: View {
+    @ObservedObject var monitor: WirelessMonitorModel
+    let scan: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(L10n.text("Prohledat síť"), action: scan)
+                .disabled(monitor.isScanning)
+            if monitor.isScanning {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L10n.text("Prohledávám síť…"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct WirelessReceiverList: View {
+    @ObservedObject var monitor: WirelessMonitorModel
+
+    var body: some View {
+        if monitor.receivers.isEmpty {
+            Text(L10n.text("Zatím nebyl nalezen žádný přijímač."))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(monitor.receivers) { receiver in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Circle()
+                            .fill(receiver.phase == .connected ? Color.green : Color.secondary)
+                            .frame(width: 8, height: 8)
+                        Text(verbatim: title(of: receiver))
+                            .lineLimit(1)
+                        Text(statusText(of: receiver))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+    }
+
+    private func title(of receiver: WirelessReceiverStatus) -> String {
+        let description = [receiver.model, receiver.name]
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        return description.isEmpty ? receiver.address : "\(description) (\(receiver.address))"
+    }
+
+    private func statusText(of receiver: WirelessReceiverStatus) -> String {
+        switch receiver.phase {
+        case .connecting: L10n.text("Připojuji…")
+        case .connected: L10n.text("Připojeno")
+        case .unsupported: L10n.text("Tento model není podporován.")
+        case .unavailable: L10n.text("Nedostupný. Připojení se opakuje automaticky.")
         }
     }
 }
